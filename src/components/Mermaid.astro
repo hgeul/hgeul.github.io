@@ -1,0 +1,75 @@
+---
+interface Props {
+  caption: string;
+  diagram: string;
+}
+
+const { caption, diagram } = Astro.props;
+---
+
+<figure class="mermaid-figure" data-diagram={diagram}>
+  <div class="svg-box" data-diagram-output hidden></div>
+  <figcaption>{caption}</figcaption>
+</figure>
+
+<script>
+  const figures = document.querySelectorAll<HTMLElement>('.mermaid-figure[data-diagram]');
+  if (figures.length) {
+    const loadMermaid = import('mermaid');
+    const root = document.documentElement;
+    const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+    let revision = 0;
+    let pending = Promise.resolve();
+
+    function renderDiagrams() {
+      const current = ++revision;
+      pending = pending.then(async () => {
+        const { default: mermaid } = await loadMermaid;
+        if (current !== revision) return;
+
+        const dark = root.dataset.theme ? root.dataset.theme === 'dark' : systemTheme.matches;
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: 'strict',
+          theme: dark ? 'dark' : 'neutral',
+          fontFamily: getComputedStyle(document.body).fontFamily,
+          suppressErrorRendering: true,
+          flowchart: { htmlLabels: false, useMaxWidth: false },
+          sequence: { useMaxWidth: false, width: 100, height: 42, actorMargin: 24 },
+          state: { useMaxWidth: false },
+        });
+
+        for (const [index, figure] of Array.from(figures).entries()) {
+          const output = figure.querySelector<HTMLElement>('[data-diagram-output]');
+          const diagram = figure.dataset.diagram;
+          if (!output || !diagram) continue;
+          try {
+            const { svg } = await mermaid.render(`blog-diagram-${current}-${index}`, diagram);
+            if (current !== revision) return;
+            output.innerHTML = svg;
+            output.hidden = false;
+          } catch (error) {
+            console.error('Mermaid diagram could not be rendered', error);
+          }
+        }
+      }).catch((error) => console.error('Mermaid could not be loaded', error));
+    }
+
+    new MutationObserver(renderDiagrams).observe(root, {
+      attributes: true,
+      attributeFilter: ['data-theme'],
+    });
+    systemTheme.addEventListener('change', renderDiagrams);
+    renderDiagrams();
+  }
+</script>
+
+<style>
+  .mermaid-figure .svg-box :global(svg) {
+    display: inline-block;
+    height: auto;
+    width: auto;
+    max-width: none;
+    vertical-align: middle;
+  }
+</style>
