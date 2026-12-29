@@ -13,7 +13,6 @@ const { title, description, pubDate, updatedDate, tags } = post.data;
     <header class="post-head rise">
       <div class="meta mono">
         <FormattedDate date={pubDate} />
-        {updatedDate && <span> · 수정 <FormattedDate date={updatedDate} /></span>}
       </div>
       <h1>{title}</h1>
       {description && <p class="lede">{description}</p>}
