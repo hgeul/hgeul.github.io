@@ -1,13 +1,17 @@
 ---
-title: "'그거'가 뭔지 AI는 몰랐다: 대화 기억을 붙이려다 mem0에 두 번 데인 이야기"
-description: 멀티턴 챗봇이 이전 대화를 기억하게 하려고 mem0를 붙였다가 만난 두 라이브러리 버그. import부터 막은 protobuf 디스크립터 충돌, 그리고 한 유저만 지우려다 전 유저 기억을 날린 delete_all.
+title: "mem0를 붙이다 만난 protobuf 충돌과 Milvus 삭제 문제"
+description: mem0를 불러오자 protobuf가 충돌했고, 한 사용자의 기억을 지우려던 호출은 Milvus 테스트 컬렉션을 비웠다. 두 호출이 어디서 꼬였고 어떻게 처리했는지 정리했다.
 pubDate: 2026-07-25
-updatedDate: 2026-09-03
+updatedDate: 2026-12-29
 tags: ['mem0', 'RAG', 'Milvus', 'protobuf', '트러블슈팅']
 draft: false
 ---
 
-멀티턴 챗봇을 만들다 보면 이런 데서 막힌다.
+import Mermaid from '../../components/Mermaid.astro';
+
+챗봇이 앞 대화를 기억하게 하려고 mem0를 붙였다. 처음엔 `import`에서 프로세스가 죽었다. 그걸 해결하고 삭제를 테스트했더니, 한 사용자의 기억만 지우려던 호출에 Milvus 테스트 컬렉션이 통째로 비었다.
+
+원래 풀려던 문제는 이런 대화였다.
 
 <div class="chat">
 <div class="turn user"><span class="avatar">🧑</span><div class="bubble">예약 취소 규정이 어떻게 되나요?</div></div>
@@ -16,31 +20,17 @@ draft: false
 <div class="turn bot"><span class="avatar">🤖</span><div class="bubble">결제를 취소하시려는 건가요? 결제 취소는 주문 내역에서 하실 수 있어요.</div></div>
 </div>
 
-"그거"가 예약 취소라는 걸 사람은 앞 대화로 안다. 그런데 챗봇은 질문을 하나씩 따로 받아서, "그거 어떻게"만 보고는 뭘 묻는지 모른다. 방금처럼 엉뚱하게 결제 취소를 안내하는 이유다. 앞 대화를 이용해 대명사를 풀고 사용자가 자주 찾는 정보까지 기억하게 하려고 메모리 레이어를 붙이기로 했다.
+앞 대화를 보면 “그거”는 예약 취소다. 챗봇은 질문을 하나씩 따로 받아서 결제 취소로 알아들었다. 앞에서 무슨 얘기를 했는지 이어서 답하고, 사용자 정보도 기억하게 만들고 싶었다. mem0는 대화에서 기억할 내용을 뽑아 두고 새 질문에 관련된 내용을 찾아 쓸 수 있다. RAG 검색에 이미 Milvus를 쓰고 있어서 메모리도 같은 저장소에 두기로 했다.
 
-## 대화의 핵심 정보를 벡터로 저장하는 mem0
+## mem0를 불러오자 `common.proto`가 충돌했다
 
-후보는 [memori](https://discuss.pytorch.kr/t/memori-llm-ai-sql/8922)와 [mem0](https://docs.mem0.ai/) 둘이었다. 둘 다 대화에서 핵심 사실(Fact)을 뽑아 저장하는 오픈소스 메모리 레이어다. 갈리는 건 저장 방식이다. memori는 관계형 DB(SQL)에 넣고, mem0는 벡터로 넣는다.
+에러를 보니 protobuf에 같은 이름의 파일이 이미 등록돼 있다고 나왔다. `.proto`는 데이터 형식을 정의하는 파일이다. 당시 `qdrant-client`와 `pymilvus`가 둘 다 `common.proto`라는 이름을 쓰고 있었고, 같은 프로세스에서 두 정의를 등록하다가 충돌했다. 에러에 나온 `_POINTID`는 Qdrant 쪽 정의에 있었다.
 
-mem0는 대화에서 LLM이 뽑은 핵심 사실(Fact)을 저장한다. 예를 들면 "예약 취소는 마이페이지에서 한다" 같은 정보다. 대화가 길어져도 추출한 Fact 수십 개만 남기고, 새 질문이 오면 관련 Fact를 찾아 LLM에 함께 넣어준다.
+벡터 저장소로는 Milvus만 쓰고 있어서 Qdrant가 어디서 들어왔는지 봤다. 당시 mem0는 `import`할 때 `qdrant_client`도 불러오고 있었다.
 
-필요했던 기능은 대화 맥락으로 대명사를 풀고("그거" → "예약 취소") 사용자 프로파일을 기억하는 것이었다. RAG 검색에 이미 Milvus를 쓰고 있어서 벡터 방식인 mem0를 같은 스택에 붙이기도 쉬웠다. 메모리 저장소도 Milvus로 정했다.
+먼저 `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python`을 설정해 순수 파이썬 구현으로 바꿔 봤다. 당시 버전 조합에서는 `_POINTID` 에러가 그대로 났다.
 
-기능 자체는 금방 붙었다. 시간을 잡아먹은 건 mem0가 함께 설치한 라이브러리였다. 처음에는 `import`가 실패했고, 그다음에는 `delete`가 예상과 다르게 동작했다.
-
-## qdrant와 pymilvus의 protobuf가 import에서 충돌했다
-
-mem0를 `import` 하는 순간 protobuf 디스크립터 충돌로 프로세스가 종료됐다.
-
-protobuf는 데이터 형식을 미리 정의해두는 도구다(구글이 만들었고, 많은 라이브러리가 내부 통신에 쓴다). 프로그램이 시작할 때 이 형식 정의 파일(`.proto`)을 **전역 목록에 파일명으로 하나씩** 등록하는데, 같은 파일명이 두 번 등록되려 하면 "이미 있다"며 거부한다.
-
-하필 `qdrant-client`와 `pymilvus`가 둘 다 `common.proto`라는 같은 이름의 정의를 들고 있었다. 한 프로세스에서 같이 로드되니 뒤에 온 쪽이 "A file with this name is already in the pool"이라며 죽었다. 에러가 물고 늘어진 `_POINTID`는 qdrant 쪽 정의의 심볼이었다.
-
-우리는 벡터스토어로 Milvus만 썼지만, mem0가 `import` 과정에서 `qdrant_client`까지 불러왔다. 이때 qdrant의 proto가 pymilvus proto와 충돌했다.
-
-흔한 해법부터 시도했다. `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` 환경변수로 순수 파이썬 구현으로 바꾸는 방법인데, 우리 버전 조합에선 `_POINTID` 에러가 안 풀렸다.
-
-충돌을 피하려고 **mem0를 import 하기 전에 `qdrant_client`를 stub 모듈로 선등록**해 해당 proto가 로드되지 않게 했다. 단 빈 모듈만 넣으면 mem0가 `from qdrant_client import QdrantClient` 하다가 `ImportError`가 난다. mem0가 참조하는 이름(`QdrantClient`, `models`)만 빈 껍데기로 채워두면 import는 통과하면서 실제 proto는 올라오지 않는다.
+Milvus만 쓰는 환경이라 `qdrant_client`를 불러오는 부분을 우회했다. mem0를 읽기 전에 이름만 같은 임시 모듈을 등록했다. 빈 모듈로 두면 mem0가 찾는 `QdrantClient`에서 `ImportError`가 나기 때문에, 참조하는 `QdrantClient`와 `models`만 넣었다. 이렇게 하니 Qdrant의 `.proto`를 읽지 않고 mem0를 불러올 수 있었다.
 
 <details>
 <summary>stub 선등록 (개념 최소 예제)</summary>
@@ -66,31 +56,26 @@ from mem0 import Memory  # 이제 qdrant proto가 안 올라와 충돌이 안 �
 
 </details>
 
-정공법은 protobuf 패키징을 고치거나 버전을 맞추는 것이지만, 우리 쪽에서 손댈 수 있는 범위가 아니었다. 안 쓰는 벡터스토어를 로드조차 안 하게 막는 게 가장 확실했다.
+이 우회는 Qdrant를 쓰지 않는 우리 구성에서 적용했다. 이후 Qdrant 쪽에서는 다른 라이브러리와의 충돌을 피하려고 파일 이름을 `qdrant_common.proto`로 바꿨다. [qdrant-client 변경 내역](https://github.com/qdrant/qdrant-client/pull/1125)
 
-덧붙이면, qdrant도 이 충돌 때문에 나중에 자기 `common.proto`를 `qdrant_common.proto`로 이름을 바꿨다. 버전에 묶인 문제라, 최신 조합에선 이 에러를 아예 안 볼 수도 있다. 우리가 겪은 건 그 전의 특정 버전 조합에서였다.
+## 한 사용자의 기억을 지웠는데 Milvus 컬렉션이 비었다
 
-## delete_all이 필터를 무시하고 컬렉션을 비웠다
+삭제를 테스트할 때는 `delete_all(user_id=...)`로 한 사용자의 기억만 지우려고 했다. 그런데 다른 사용자의 기억까지 전부 사라졌다.
 
-개발 중 한 사용자의 대화 메모리만 지우려고 `delete_all(user_id=...)`를 호출했는데, **테스트 컬렉션이 통째로 비었다.**
+mem0 문서에서는 `user_id`로 삭제 범위를 지정할 수 있었다. 구현을 따라가 보니 조건에 맞는 메모리를 지운 뒤에도 `vector_store.reset()`이 실행됐다. 당시 Milvus 구현에서 이 호출은 컬렉션을 통째로 지우고 다시 만들었다. GitHub에도 같은 문제가 올라와 있었고, 이후 수정에서는 `reset()` 호출이 빠졌다. [mem0 삭제 문서](https://docs.mem0.ai/core-concepts/memory-operations/delete) · [mem0 이슈 #3928](https://github.com/mem0ai/mem0/issues/3928)
 
-mem0 문서에는 `delete_all`이 user, agent, run, 메타데이터 기준으로 **필터해서 지운다**고 돼 있다. 실제 구현은 내부에서 `vector_store.reset()`을 호출했고, 이 메서드는 **컬렉션을 통째로 DROP하고 다시 만든다.** 필터는 적용되지 않았다.
+<Mermaid
+  caption="한 사용자의 기억을 지우려던 호출이 당시 구현에서는 저장소 초기화로 이어져 테스트 컬렉션 전체가 비었다."
+  diagram={`flowchart TB
+  accTitle: 기대한 사용자별 삭제와 테스트 결과
+  A["delete_all에 user_id 전달"] -.-> B["기대한 범위 · 해당 사용자의 기억"]
+  A --> C["실제 호출 · vector_store.reset()"]
+  C --> D["관측한 결과 · 테스트 컬렉션이 비어 있음"]`}
+/>
 
-같은 문제는 mem0 GitHub 이슈에도 올라와 있었다 ([#3928](https://github.com/mem0ai/mem0/issues/3928): "delete_all이 filter 대신 reset()을 호출해 전 유저 메모리를 지운다", [#3746](https://github.com/mem0ai/mem0/issues/3746)). 문서와 구현이 어긋난 알려진 버그였다.
-
-`delete_all`은 빼고, 지울 메모리를 조회한 뒤 **개별 삭제를 반복**했다. 느리지만 테스트 컬렉션 전체가 비는 일은 없었다.
-
-두 버그를 잡고 나니, 처음 목표대로 됐다. 이제 챗봇은 "그거"를 앞 대화로 풀어 예약 취소를 제대로 안내하고, 사용자 프로파일도 기억한다.
-
-## 두 버그에서 확인한 것
-
-- **의존성 추적**: Milvus만 사용해도 qdrant proto가 함께 로드됐다. `import`가 실패하면 직접 쓰는 코드뿐 아니라 라이브러리가 불러오는 의존성까지 확인해야 한다.
-- **삭제 연산 검증**: 문서와 실제 구현은 다를 수 있다. 되돌리기 어려운 연산은 별도 테스트 데이터로 동작을 확인해야 한다. `delete_all` 한 줄이 테스트 컬렉션을 통째로 지웠다.
-- **이슈 트래커 확인**: 두 문제 모두 먼저 겪은 사용자가 이슈를 남겨뒀다. 원인을 찾기 전에 같은 버전의 이슈가 있는지 확인하면 시간을 줄일 수 있다.
+우리 쪽에서는 지울 사용자의 기억을 먼저 조회하고, 나온 항목을 ID로 하나씩 지우도록 바꿨다. 삭제 호출은 늘어났지만, 테스트 컬렉션이 통째로 비는 일은 없었다.
 
 ## 참고
 
 - protobuf 디스크립터 풀 충돌: [protocolbuffers/protobuf #12882](https://github.com/protocolbuffers/protobuf/issues/12882), [#6550](https://github.com/protocolbuffers/protobuf/issues/6550)
-- qdrant-client의 `common.proto` 개명(충돌 회피): [qdrant/qdrant-client](https://github.com/qdrant/qdrant-client)
-- mem0 delete_all 버그: [mem0ai/mem0 #3928](https://github.com/mem0ai/mem0/issues/3928), [#3746](https://github.com/mem0ai/mem0/issues/3746)
-- mem0 delete 공식 문서: [docs.mem0.ai](https://docs.mem0.ai/core-concepts/memory-operations/delete)
+- 같은 삭제 문제가 보고된 다른 이슈 [mem0 #3746](https://github.com/mem0ai/mem0/issues/3746)
